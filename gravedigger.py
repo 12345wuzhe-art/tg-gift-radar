@@ -1,5 +1,4 @@
 import os
-import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -9,16 +8,22 @@ import requests
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 只抓取最近 35 分钟内的新帖（配合每 30 分钟跑一次，防止重复推送）
+# 只抓取最近 35 分钟内的新帖（配合每 30 分钟跑一次，防重复）
 LOOKBACK_MINUTES = 35
 
-# Reddit 要求独特的 User-Agent 才能稳定放行 RSS
 HEADERS = {
-    "User-Agent": "python:software_gravedigger_radar:v1.0 (by /u/auto_radar_bot)"
+    "User-Agent": "Mozilla/5.0 (compatible; SoftwareGravedigger/1.0; +https://github.com/)"
 }
 
-# 6 个老外最爱发“软件坏了求替代品”的核心板块
-SUBREDDITS = "software+chrome+chrome_extensions+productivity+SaaS+shopify"
+# 改为逐个板块单独扫描，互不干扰
+SUBREDDITS = [
+    "software",
+    "chrome",
+    "productivity",
+    "SaaS",
+    "shopify",
+    "Entrepreneur",
+]
 
 # 高意图关键词（命中任意一个即触发）
 KEYWORDS = [
@@ -28,7 +33,6 @@ KEYWORDS = [
 ]
 
 def translate_to_zh(text):
-    """免费自动把英文标题翻成中文，方便手机一眼看懂"""
     try:
         url = (
             "https://translate.googleapis.com/translate_a/single"
@@ -42,18 +46,17 @@ def translate_to_zh(text):
         pass
     return "（自动翻译暂不可用，请看原文）"
 
-def scan_reddit():
-    url = f"https://www.reddit.com/r/{SUBREDDITS}/new.rss?limit=50"
+def scan_subreddit(sub):
+    url = f"https://www.reddit.com/r/{sub}/new.rss?limit=25"
     resp = requests.get(url, headers=HEADERS, timeout=15)
 
     if resp.status_code != 200:
-        print(f"访问 Reddit RSS 失败，状态码: {resp.status_code}")
-        return
+        print(f"[r/{sub}] 访问失败，状态码: {resp.status_code}")
+        return 0
 
     root = ET.fromstring(resp.content)
     ns = {"atom": "http://www.w3.org/2005/Atom"}
     entries = root.findall("atom:entry", ns)
-    print(f"本次拉取最新帖子总数: {len(entries)}")
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(minutes=LOOKBACK_MINUTES)
@@ -71,7 +74,6 @@ def scan_reddit():
         link = link_el.attrib.get("href", "")
         updated_str = updated_el.text.strip()
 
-        # 解析发帖时间
         try:
             post_time = datetime.fromisoformat(updated_str.replace("Z", "+00:00"))
         except ValueError:
@@ -87,10 +89,10 @@ def scan_reddit():
 
         hit_count += 1
         zh_title = translate_to_zh(title)
-        print(f"[命中] {title} -> {zh_title}")
+        print(f"  🔥 [命中] {title} -> {zh_title}")
 
         msg = (
-            f"🪦 发现现成付费需求（软件掘墓雷达）\n\n"
+            f"🪦 发现现成付费需求（r/{sub}）\n\n"
             f"🇨🇳 中文：{zh_title}\n"
             f"🇬🇧 原文：{title}\n"
             f"🎯 命中词：{', '.join(matched)}\n\n"
@@ -103,7 +105,15 @@ def scan_reddit():
         )
         time.sleep(0.5)
 
-    print(f"扫描完成，最近 {LOOKBACK_MINUTES} 分钟内共命中 {hit_count} 条高意图需求。")
+    print(f"[r/{sub}] 扫描成功 | 拉取 {len(entries)} 帖 | 最近 {LOOKBACK_MINUTES} 分钟命中 {hit_count} 条")
+    return hit_count
 
 if __name__ == "__main__":
-    scan_reddit()
+    total_hits = 0
+    for sub in SUBREDDITS:
+        try:
+            total_hits += scan_subreddit(sub)
+        except Exception as e:
+            print(f"[r/{sub}] 扫描异常: {e}")
+        time.sleep(1.5)
+    print(f"全部扫描完成，本轮共命中 {total_hits} 条高意图需求。")
