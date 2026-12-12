@@ -59,12 +59,22 @@ def send_tg(source, title, matched, link):
         timeout=10,
     )
 
+def fetch_with_retry(url, retries=2, timeout=30):
+    for attempt in range(retries):
+        try:
+            return requests.get(url, headers=HEADERS, timeout=timeout)
+        except requests.exceptions.Timeout:
+            if attempt < retries - 1:
+                time.sleep(2)
+            else:
+                raise
+
 def scan_reddit_mirror(cutoff_ts):
     total_hits = 0
     for sub in SUBREDDITS:
         url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={sub}&size=25&sort=desc&sort_type=created_utc"
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp = fetch_with_retry(url)
             if resp.status_code != 200:
                 print(f"[Reddit r/{sub}] 访问失败，状态码: {resp.status_code}")
                 continue
@@ -91,14 +101,14 @@ def scan_reddit_mirror(cutoff_ts):
             print(f"[Reddit r/{sub}] 扫描成功 | 拉取 {len(posts)} 帖 | 命中 {hits} 条")
         except Exception as e:
             print(f"[Reddit r/{sub}] 扫描异常: {e}")
-        time.sleep(0.8)
+        time.sleep(2.0)
     return total_hits
 
 def scan_hacker_news(cutoff_ts):
     url = f"https://hn.algolia.com/api/v1/search_by_date?tags=story&hitsPerPage=50&numericFilters=created_at_i>{int(cutoff_ts)}"
     hits = 0
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = fetch_with_retry(url, retries=2, timeout=15)
         if resp.status_code != 200:
             print(f"[HackerNews] 访问失败，状态码: {resp.status_code}")
             return 0
