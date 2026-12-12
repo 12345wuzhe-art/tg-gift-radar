@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -8,68 +9,52 @@ CHAT_ID = os.environ["CHAT_ID"]
 MAX_PRICE_TON = 15.0
 MIN_DISCOUNT = 0.12
 
-API_URL = "https://api.getgems.io/graphql"
-
-# 伪装成正常浏览器访问，绕过基础反爬拦截
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Content-Type": "application/json",
-    "Accept": "application/json",
-    "Origin": "https://getgems.io",
-    "Referer": "https://getgems.io/",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
+# 6 个地板价在 6-15 TON 区间、成交最活跃的官方礼物合集
 COLLECTIONS = {
-    "Jingle Bells": "EQCehrkZtKDtVe0qyvBAsrHx3hW-hroQyDrS_MZOOVYth2DG",
-    "Light Swords": "EQDRrfw5pgIC4e6NafUAx52Z9Ym6q1k26xxaXR_qx0LKJJ7D",
-    "Love Potions": "EQD7yDu2WCgd9Uzx1dF_DQkWK7IZJJ4Mp9M9g1rGUUiQE43m",
-    "Bonded Rings": "EQCMBgeRNOjZo6A_GpF4G66VTA8V4vpSitIZzJP3Qz4ZO5YM",
-    "Loot Bags": "EQCE80Aln8YfldnQLwWMvOfloLGgmPY0eGDJz9ufG3gRui3D",
-    "Heart Lockets": "EQC4XEulxb05Le5gF6esMtDWT5XZ6tlzlMBQGNsqffxpdC5U",
+    "Light Swords": "lightsword",
+    "Santa Hats": "santahat",
+    "Sakura Flowers": "sakuraflower",
+    "Lol Pops": "lolpop",
+    "Stellar Rockets": "stellarrocket",
+    "Ice Creams": "icecream",
 }
 
-def check_arbitrage(name, address):
-    query = """
-    query($addr: String!) {
-      nftItemsByCollection(collectionAddress: $addr, first: 6, sort: "price_asc") {
-        items {
-          name
-          address
-          sale {
-            ... on NftSaleFixPrice {
-              fullPrice
-            }
-          }
-        }
-      }
-    }
-    """
-    resp = requests.post(
-        API_URL,
-        headers=HEADERS,
-        json={"query": query, "variables": {"addr": address}},
-        timeout=15,
-    )
+def check_fragment(name, slug):
+    url = f"https://fragment.com/gifts/{slug}?sort=price_asc&filter=sale"
+    resp = requests.get(url, headers=HEADERS, timeout=15)
 
     if resp.status_code != 200:
-        print(f"[{name}] 接口返回状态码 {resp.status_code}: {resp.text[:100]}")
+        print(f"[{name}] 访问失败，状态码: {resp.status_code}")
         return
 
-    data = resp.json()
-    items = data.get("data", {}).get("nftItemsByCollection", {}).get("items", [])
+    html = resp.text
+    # 提取当前在售的礼物链接与对应的 TON 价格
+    links = re.findall(r'href="(/gift/[a-zA-Z0-9_-]+)"', html)
+    prices_raw = re.findall(r'icon-ton[^>]*>\s*([0-9][0-9,.]*)\s*<', html)
+
+    # 去重链接并配对价格
+    seen = set()
+    unique_links = []
+    for l in links:
+        if l not in seen:
+            seen.add(l)
+            unique_links.append(l)
 
     priced = []
-    for item in items:
-        sale = item.get("sale")
-        if sale and sale.get("fullPrice"):
-            priced.append({
-                "name": item["name"],
-                "address": item["address"],
-                "price": float(sale["fullPrice"]) / 1e9,
-            })
+    for link, p_str in zip(unique_links, prices_raw):
+        try:
+            price = float(p_str.replace(",", ""))
+            priced.append({"link": f"https://fragment.com{link}", "price": price})
+        except ValueError:
+            continue
 
     if len(priced) < 4:
-        print(f"[{name}] 有效挂单不足 4 个，跳过")
+        print(f"[{name}] 抓到有效挂单不足 4 个（当前 {len(priced)} 个）")
         return
 
     cheapest = priced[0]
@@ -79,17 +64,15 @@ def check_arbitrage(name, address):
     print(f"[{name}] 扫描成功 | 最低价: {cheapest['price']:.2f} TON | 盘口均价: {market_avg:.2f} TON | 差价: {discount*100:.1f}%")
 
     if cheapest["price"] <= MAX_PRICE_TON and discount >= MIN_DISCOUNT:
-        buy_link = f"https://getgems.io/nft/{cheapest['address']}"
-        est_profit = market_avg * 0.98 - cheapest["price"]
+        est_profit = market_avg * 0.95 - cheapest["price"]
         msg = (
-            f"🚨 发现真错价急甩单！\n\n"
+            f"🚨 发现 Fragment 官方礼物错价单！\n\n"
             f"📦 合集：{name}\n"
-            f"🏷️ 编号：{cheapest['name']}\n"
             f"💰 最低挂单：{cheapest['price']:.2f} TON\n"
             f"📊 盘口均价：{market_avg:.2f} TON（第2-4名）\n"
             f"🔥 低于盘口：{discount*100:.1f}%\n"
             f"💵 扣费预估利润：+{est_profit:.2f} TON\n\n"
-            f"👉 1秒直达抢购：\n{buy_link}"
+            f"👉 1秒直达抢购：\n{cheapest['link']}"
         )
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
@@ -98,8 +81,8 @@ def check_arbitrage(name, address):
         )
 
 if __name__ == "__main__":
-    for name, addr in COLLECTIONS.items():
+    for name, slug in COLLECTIONS.items():
         try:
-            check_arbitrage(name, addr)
+            check_fragment(name, slug)
         except Exception as e:
             print(f"[{name}] 扫描异常: {e}")
