@@ -91,4 +91,120 @@ def translate_to_zh(text):
         if r.status_code == 200:
             parts = r.json()[0]
             return "".join(p[0] for p in parts if p[0])
-    except
+    except Exception:
+        pass
+    return "（自动翻译暂不可用，请看原文）"
+
+def fetch_with_retry(url, retries=2, timeout=25):
+    for attempt in range(retries):
+        try:
+            return requests.get(url, headers=HEADERS, timeout=timeout)
+        except requests.exceptions.Timeout:
+            if attempt < retries - 1:
+                time.sleep(2)
+            else:
+                raise
+
+def match_lead(text, intent_words):
+    t = text.lower()
+    if any(b in t for b in BLACKLIST):
+        return [], []
+    matched_cats = []
+    for cat, kws in CATEGORIES.items():
+        if any(kw in t for kw in kws):
+            matched_cats.append(cat)
+    if not matched_cats:
+        return [], []
+    matched_intents = [iw for iw in intent_words if iw in t]
+    if not matched_intents:
+        return [], []
+    return matched_cats, matched_intents
+
+def send_tg(sub, lead_type, cats, raw_text, link):
+    primary_cat = cats[0]
+    cat_str = " / ".join(cats)
+    snippet = raw_text.strip().replace("\n", " ")[:260]
+    zh_text = translate_to_zh(snippet)
+    reply_tpl = REPLY_TEMPLATES.get(primary_cat, "")
+
+    print(f"  🎯 [命中-{lead_type}] {cat_str} | {snippet[:60]}")
+    msg = (
+        f"🎯 【{cat_str}】新线索（{lead_type}）\n"
+        f"📍 来源：Reddit r/{sub}\n\n"
+        f"🇨🇳 客户要什么：\n{zh_text}\n\n"
+        f"🇬🇧 原文：\n{snippet}\n\n"
+        f"💬 现成英文回复（长按复制）：\n{reply_tpl}\n\n"
+        f"👉 1秒直达截单：\n{link}"
+    )
+    requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={"chat_id": CHAT_ID, "text": msg},
+        timeout=10,
+    )
+
+def scan_all(cutoff_ts):
+    after_ts = int(cutoff_ts)
+    total_hits = 0
+    for sub in SUBREDDITS:
+        # 1. 扫新发求助帖（带上 after 时间窗口，消除 422）
+        sub_url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&limit=25&sort=desc"
+        try:
+            resp = fetch_with_retry(sub_url)
+            if resp.status_code == 200:
+                posts = resp.json().get("data", [])
+                hits = 0
+                for p in posts:
+                    title = p.get("title") or ""
+                    body = p.get("selftext") or ""
+                    full_text = f"{title} {body}".strip()
+                    cats, _ = match_lead(full_text, POST_INTENT_WORDS)
+                    if cats:
+                        permalink = p.get("permalink", "")
+                        link = f"https://www.reddit.com{permalink}" if permalink else p.get("url", "")
+                        send_tg(sub, "屋主发帖求助", cats, full_text, link)
+                        hits += 1
+                        total_hits += 1
+                        time.sleep(0.5)
+                print(f"[r/{sub} 发帖] 扫描成功 | 拉取 {len(posts)} 帖 | 命中 {hits} 条")
+            else:
+                print(f"[r/{sub} 发帖] 访问失败，状态码: {resp.status_code} | {resp.text[:100]}")
+        except Exception as e:
+            print(f"[r/{sub} 发帖] 扫描异常: {e}")
+
+        time.sleep(1.0)
+
+        # 2. 扫评论区截胡（带上 after 时间窗口，消除 422）
+        com_url = f"https://arctic-shift.photon-reddit.com/api/comments/search?subreddit={sub}&after={after_ts}&limit=50&sort=desc"
+        try:
+            resp = fetch_with_retry(com_url)
+            if resp.status_code == 200:
+                comments = resp.json().get("data", [])
+                hits = 0
+                for c in comments:
+                    body = c.get("body") or ""
+                    cats, _ = match_lead(body, COMMENT_INTENT_WORDS)
+                    if cats:
+                        permalink = c.get("permalink", "")
+                        if permalink:
+                            link = f"https://www.reddit.com{permalink}"
+                        else:
+                            link_id = (c.get("link_id") or "").replace("t3_", "")
+                            cid = c.get("id") or ""
+                            link = f"https://www.reddit.com/r/{sub}/comments/{link_id}/_/{cid}/"
+                        send_tg(sub, "评论区截胡", cats, body, link)
+                        hits += 1
+                        total_hits += 1
+                        time.sleep(0.5)
+                print(f"[r/{sub} 评论] 扫描成功 | 拉取 {len(comments)} 条 | 命中 {hits} 条")
+            else:
+                print(f"[r/{sub} 评论] 访问失败，状态码: {resp.status_code} | {resp.text[:100]}")
+        except Exception as e:
+            print(f"[r/{sub} 评论] 扫描异常: {e}")
+
+        time.sleep(1.0)
+
+    print(f"全部扫描完成，本轮共命中 {total_hits} 条新加坡装修/维修精准线索。")
+
+if __name__ == "__main__":
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MINUTES)).timestamp()
+    scan_all(cutoff_ts)
