@@ -11,7 +11,8 @@ CHAT_ID = os.environ["CHAT_ID"]
 LOOKBACK_MINUTES = 35
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept": "application/json",
 }
 
 # 新加坡本地屋主最集中的 3 个板块
@@ -100,7 +101,7 @@ def translate_to_zh(text):
         pass
     return "（自动翻译暂不可用，请看原文）"
 
-def fetch_with_retry(url, retries=2, timeout=30):
+def fetch_with_retry(url, retries=2, timeout=25):
     for attempt in range(retries):
         try:
             return requests.get(url, headers=HEADERS, timeout=timeout)
@@ -150,8 +151,8 @@ def send_tg(sub, lead_type, cats, raw_text, link):
 def scan_all(cutoff_ts):
     total_hits = 0
     for sub in SUBREDDITS:
-        # 1. 扫新发求助帖
-        sub_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={sub}&size=25&sort=desc&sort_type=created_utc"
+        # 1. 扫新发求助帖（改用 Arctic Shift 稳定镜像）
+        sub_url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit=25&sort=desc"
         try:
             resp = fetch_with_retry(sub_url)
             if resp.status_code == 200:
@@ -166,7 +167,7 @@ def scan_all(cutoff_ts):
                     cats, _ = match_lead(full_text, POST_INTENT_WORDS)
                     if cats:
                         permalink = p.get("permalink", "")
-                        link = f"https://www.reddit.com{permalink}" if permalink else p.get("full_link", "")
+                        link = f"https://www.reddit.com{permalink}" if permalink else p.get("url", "")
                         send_tg(sub, "屋主发帖求助", cats, full_text, link)
                         hits += 1
                         total_hits += 1
@@ -177,10 +178,10 @@ def scan_all(cutoff_ts):
         except Exception as e:
             print(f"[r/{sub} 发帖] 扫描异常: {e}")
 
-        time.sleep(1.5)
+        time.sleep(1.0)
 
-        # 2. 扫评论区截胡（抓留 PM / 求师傅联系方式）
-        com_url = f"https://api.pullpush.io/reddit/search/comment/?subreddit={sub}&size=50&sort=desc&sort_type=created_utc"
+        # 2. 扫评论区截胡（改用 Arctic Shift 稳定镜像）
+        com_url = f"https://arctic-shift.photon-reddit.com/api/comments/search?subreddit={sub}&limit=50&sort=desc"
         try:
             resp = fetch_with_retry(com_url)
             if resp.status_code == 200:
@@ -209,7 +210,7 @@ def scan_all(cutoff_ts):
         except Exception as e:
             print(f"[r/{sub} 评论] 扫描异常: {e}")
 
-        time.sleep(1.5)
+        time.sleep(1.0)
 
     print(f"全部扫描完成，本轮共命中 {total_hits} 条新加坡装修/维修精准线索。")
 
