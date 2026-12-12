@@ -1,19 +1,21 @@
 import os
 import re
+import time
 import requests
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 预算上限（15 TON ≈ 47 U）& 最小套利空间（12%）
+# 预算上限（15 TON ≈ 47 U）& 最小套利空间（10%）
 MAX_PRICE_TON = 15.0
-MIN_DISCOUNT = 0.12
+MIN_DISCOUNT = 0.10
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+# 20 个高成交量、地板价在 6-15 TON 左右的官方热门合集
 COLLECTIONS = {
     "Light Swords": "lightsword",
     "Santa Hats": "santahat",
@@ -21,6 +23,20 @@ COLLECTIONS = {
     "Lol Pops": "lolpop",
     "Stellar Rockets": "stellarrocket",
     "Ice Creams": "icecream",
+    "Snoop Doggs": "snoopdogg",
+    "Myth Masks": "mythmask",
+    "Chill Flames": "chillflame",
+    "Timeless Books": "timelessbook",
+    "Easter Eggs": "easteregg",
+    "Liberty Figures": "libertyfigure",
+    "Vice Creams": "vicecream",
+    "Instant Ramens": "instantramen",
+    "Big Years": "bigyear",
+    "Victory Medals": "victorymedal",
+    "Mood Packs": "moodpack",
+    "Swag Bags": "swagbag",
+    "Xmas Stockings": "xmasstocking",
+    "Candy Canes": "candycane",
 }
 
 def check_fragment(name, slug):
@@ -32,7 +48,6 @@ def check_fragment(name, slug):
         return
 
     html = resp.text
-    # 按每个礼物卡片整块匹配，防止链接和价格错位
     cards = re.findall(r'<a[^>]+href="(/gift/[^"]+)"[^>]*>(.*?)</a>', html, re.DOTALL)
 
     priced = []
@@ -40,7 +55,6 @@ def check_fragment(name, slug):
     for path, body in cards:
         if path in seen:
             continue
-        # 提取卡片里的 TON 价格数字
         m = re.search(r'icon-ton[^>]*>\s*([0-9][0-9,\.]*)', body)
         if not m:
             continue
@@ -52,9 +66,7 @@ def check_fragment(name, slug):
             continue
 
     if len(priced) < 4:
-        title_m = re.search(r'<title>(.*?)</title>', html, re.IGNORECASE | re.DOTALL)
-        page_title = title_m.group(1).strip() if title_m else "无标题"
-        print(f"[{name}] 有效挂单不足 4 个（当前 {len(priced)} 个 | 卡片数: {len(cards)} | 网页标题: {page_title}）")
+        print(f"[{name}] 有效挂单不足 4 个（当前 {len(priced)} 个），跳过")
         return
 
     cheapest = priced[0]
@@ -86,3 +98,4 @@ if __name__ == "__main__":
             check_fragment(name, slug)
         except Exception as e:
             print(f"[{name}] 扫描异常: {e}")
+        time.sleep(0.6)
