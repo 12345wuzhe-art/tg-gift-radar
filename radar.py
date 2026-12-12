@@ -10,7 +10,15 @@ MIN_DISCOUNT = 0.12
 
 API_URL = "https://api.getgems.io/graphql"
 
-# 已预置 6 个官方热门 Telegram 礼物合集，无需手动找地址
+# 伪装成正常浏览器访问，绕过基础反爬拦截
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Origin": "https://getgems.io",
+    "Referer": "https://getgems.io/",
+}
+
 COLLECTIONS = {
     "Jingle Bells": "EQCehrkZtKDtVe0qyvBAsrHx3hW-hroQyDrS_MZOOVYth2DG",
     "Light Swords": "EQDRrfw5pgIC4e6NafUAx52Z9Ym6q1k26xxaXR_qx0LKJJ7D",
@@ -36,10 +44,20 @@ def check_arbitrage(name, address):
       }
     }
     """
-    resp = requests.post(API_URL, json={"query": query, "variables": {"addr": address}}, timeout=15)
-    items = resp.json().get("data", {}).get("nftItemsByCollection", {}).get("items", [])
+    resp = requests.post(
+        API_URL,
+        headers=HEADERS,
+        json={"query": query, "variables": {"addr": address}},
+        timeout=15,
+    )
 
-    # 提取有效的一口价挂单
+    if resp.status_code != 200:
+        print(f"[{name}] 接口返回状态码 {resp.status_code}: {resp.text[:100]}")
+        return
+
+    data = resp.json()
+    items = data.get("data", {}).get("nftItemsByCollection", {}).get("items", [])
+
     priced = []
     for item in items:
         sale = item.get("sale")
@@ -47,24 +65,22 @@ def check_arbitrage(name, address):
             priced.append({
                 "name": item["name"],
                 "address": item["address"],
-                "price": float(sale["fullPrice"]) / 1e9
+                "price": float(sale["fullPrice"]) / 1e9,
             })
 
-    # 至少需要 4 个挂单才能做盘口深度环比
     if len(priced) < 4:
+        print(f"[{name}] 有效挂单不足 4 个，跳过")
         return
 
     cheapest = priced[0]
-    # 用第 2、3、4 名的均价作为真实正常市场价
     market_avg = sum(x["price"] for x in priced[1:4]) / 3.0
-
-    if cheapest["price"] > MAX_PRICE_TON:
-        return
-
     discount = (market_avg - cheapest["price"]) / market_avg
-    if discount >= MIN_DISCOUNT:
+
+    print(f"[{name}] 扫描成功 | 最低价: {cheapest['price']:.2f} TON | 盘口均价: {market_avg:.2f} TON | 差价: {discount*100:.1f}%")
+
+    if cheapest["price"] <= MAX_PRICE_TON and discount >= MIN_DISCOUNT:
         buy_link = f"https://getgems.io/nft/{cheapest['address']}"
-        est_profit = market_avg * 0.98 - cheapest["price"]  # 扣除 2% 市场手续费
+        est_profit = market_avg * 0.98 - cheapest["price"]
         msg = (
             f"🚨 发现真错价急甩单！\n\n"
             f"📦 合集：{name}\n"
