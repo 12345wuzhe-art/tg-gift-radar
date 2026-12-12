@@ -14,7 +14,6 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-# 6 个地板价在 6-15 TON 区间、成交最活跃的官方礼物合集
 COLLECTIONS = {
     "Light Swords": "lightsword",
     "Santa Hats": "santahat",
@@ -33,28 +32,29 @@ def check_fragment(name, slug):
         return
 
     html = resp.text
-    # 提取当前在售的礼物链接与对应的 TON 价格
-    links = re.findall(r'href="(/gift/[a-zA-Z0-9_-]+)"', html)
-    prices_raw = re.findall(r'icon-ton[^>]*>\s*([0-9][0-9,.]*)\s*<', html)
-
-    # 去重链接并配对价格
-    seen = set()
-    unique_links = []
-    for l in links:
-        if l not in seen:
-            seen.add(l)
-            unique_links.append(l)
+    # 按每个礼物卡片整块匹配，防止链接和价格错位
+    cards = re.findall(r'<a[^>]+href="(/gift/[^"]+)"[^>]*>(.*?)</a>', html, re.DOTALL)
 
     priced = []
-    for link, p_str in zip(unique_links, prices_raw):
+    seen = set()
+    for path, body in cards:
+        if path in seen:
+            continue
+        # 提取卡片里的 TON 价格数字
+        m = re.search(r'icon-ton[^>]*>\s*([0-9][0-9,\.]*)', body)
+        if not m:
+            continue
         try:
-            price = float(p_str.replace(",", ""))
-            priced.append({"link": f"https://fragment.com{link}", "price": price})
+            price = float(m.group(1).replace(",", ""))
+            seen.add(path)
+            priced.append({"link": f"https://fragment.com{path}", "price": price})
         except ValueError:
             continue
 
     if len(priced) < 4:
-        print(f"[{name}] 抓到有效挂单不足 4 个（当前 {len(priced)} 个）")
+        title_m = re.search(r'<title>(.*?)</title>', html, re.IGNORECASE | re.DOTALL)
+        page_title = title_m.group(1).strip() if title_m else "无标题"
+        print(f"[{name}] 有效挂单不足 4 个（当前 {len(priced)} 个 | 卡片数: {len(cards)} | 网页标题: {page_title}）")
         return
 
     cheapest = priced[0]
