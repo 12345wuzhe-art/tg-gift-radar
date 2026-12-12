@@ -7,8 +7,8 @@ import requests
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 每次扫最近 35 分钟的新帖与新评论（配合每 30 分钟跑一次）
-LOOKBACK_MINUTES = 35
+# 每次扫最近 45 分钟的新帖与新评论（配合每 30 分钟跑一次，兼容镜像站微小延迟）
+LOOKBACK_MINUTES = 45
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -95,15 +95,20 @@ def translate_to_zh(text):
         pass
     return "（自动翻译暂不可用，请看原文）"
 
-def fetch_with_retry(url, retries=2, timeout=25):
+def fetch_with_retry(url, retries=3, timeout=25):
     for attempt in range(retries):
         try:
-            return requests.get(url, headers=HEADERS, timeout=timeout)
+            resp = requests.get(url, headers=HEADERS, timeout=timeout)
+            if resp.status_code in (422, 429, 502, 503) and attempt < retries - 1:
+                time.sleep(6)
+                continue
+            return resp
         except requests.exceptions.Timeout:
             if attempt < retries - 1:
-                time.sleep(2)
+                time.sleep(5)
             else:
                 raise
+    return resp
 
 def match_lead(text, intent_words):
     t = text.lower()
@@ -143,17 +148,18 @@ def send_tg(sub, lead_type, cats, raw_text, link):
     )
 
 def scan_all(cutoff_ts):
-    after_ts = int(cutoff_ts)
     total_hits = 0
     for sub in SUBREDDITS:
-        # 1. 扫新发求助帖（带上 after 时间窗口，消除 422）
-        sub_url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&after={after_ts}&limit=25&sort=desc"
+        # 1. 扫新发求助帖
+        sub_url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit=25&sort=desc"
         try:
             resp = fetch_with_retry(sub_url)
             if resp.status_code == 200:
                 posts = resp.json().get("data", [])
                 hits = 0
                 for p in posts:
+                    if p.get("created_utc", 0) < cutoff_ts:
+                        continue
                     title = p.get("title") or ""
                     body = p.get("selftext") or ""
                     full_text = f"{title} {body}".strip()
@@ -167,20 +173,22 @@ def scan_all(cutoff_ts):
                         time.sleep(0.5)
                 print(f"[r/{sub} 发帖] 扫描成功 | 拉取 {len(posts)} 帖 | 命中 {hits} 条")
             else:
-                print(f"[r/{sub} 发帖] 访问失败，状态码: {resp.status_code} | {resp.text[:100]}")
+                print(f"[r/{sub} 发帖] 访问失败，状态码: {resp.status_code}")
         except Exception as e:
             print(f"[r/{sub} 发帖] 扫描异常: {e}")
 
-        time.sleep(1.0)
+        time.sleep(4.0)
 
-        # 2. 扫评论区截胡（带上 after 时间窗口，消除 422）
-        com_url = f"https://arctic-shift.photon-reddit.com/api/comments/search?subreddit={sub}&after={after_ts}&limit=50&sort=desc"
+        # 2. 扫评论区截胡
+        com_url = f"https://arctic-shift.photon-reddit.com/api/comments/search?subreddit={sub}&limit=50&sort=desc"
         try:
             resp = fetch_with_retry(com_url)
             if resp.status_code == 200:
                 comments = resp.json().get("data", [])
                 hits = 0
                 for c in comments:
+                    if c.get("created_utc", 0) < cutoff_ts:
+                        continue
                     body = c.get("body") or ""
                     cats, _ = match_lead(body, COMMENT_INTENT_WORDS)
                     if cats:
@@ -197,11 +205,11 @@ def scan_all(cutoff_ts):
                         time.sleep(0.5)
                 print(f"[r/{sub} 评论] 扫描成功 | 拉取 {len(comments)} 条 | 命中 {hits} 条")
             else:
-                print(f"[r/{sub} 评论] 访问失败，状态码: {resp.status_code} | {resp.text[:100]}")
+                print(f"[r/{sub} 评论] 访问失败，状态码: {resp.status_code}")
         except Exception as e:
             print(f"[r/{sub} 评论] 扫描异常: {e}")
 
-        time.sleep(1.0)
+        time.sleep(4.0)
 
     print(f"全部扫描完成，本轮共命中 {total_hits} 条新加坡装修/维修精准线索。")
 
