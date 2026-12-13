@@ -6,10 +6,11 @@ from web3 import Web3
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 专盯 400U 本金吃得下的小额坏账区间（美元）
+# 专盯 400U 本金吃得下的小额活矿区间（美元）
 MIN_DEBT_USD = 50.0
 MAX_DEBT_USD = 400.0
-# 濒危预警线：健康度低于 1.05 就纳入视野，低于 1.00 为可直接清算
+# 核心过滤：踢掉 HF < 0.80 的穿仓死账，只盯 0.80 ~ 1.05 的活矿与濒危猎物
+MIN_HF_THRESHOLD = 0.80
 WARN_HF_THRESHOLD = 1.05
 
 MORPHO_API = "https://blue-api.morpho.org/graphql"
@@ -28,10 +29,10 @@ def send_tg(msg):
 
 
 def scan_base_morpho_liquidations():
-    print(f"=== 开始扫描 Base 链 Morpho 小额清算 (${MIN_DEBT_USD:.0f}-${MAX_DEBT_USD:.0f}) ===")
+    print(f"=== 开始扫描 Base 链 Morpho 活矿 (${MIN_DEBT_USD:.0f}-${MAX_DEBT_USD:.0f} | HF {MIN_HF_THRESHOLD}-{WARN_HF_THRESHOLD}) ===")
 
     query = """
-    query ($maxHf: Float!) {
+    query ($minHf: Float!, $maxHf: Float!) {
       marketPositions(
         first: 100
         orderBy: HealthFactor
@@ -39,6 +40,7 @@ def scan_base_morpho_liquidations():
         where: {
           chainId_in: [8453]
           borrowShares_gte: 1
+          healthFactor_gte: $minHf
           healthFactor_lte: $maxHf
         }
       ) {
@@ -67,7 +69,7 @@ def scan_base_morpho_liquidations():
     try:
         resp = requests.post(
             MORPHO_API,
-            json={"query": query, "variables": {"maxHf": WARN_HF_THRESHOLD}},
+            json={"query": query, "variables": {"minHf": MIN_HF_THRESHOLD, "maxHf": WARN_HF_THRESHOLD}},
             headers={"Content-Type": "application/json"},
             timeout=20,
         )
@@ -81,7 +83,7 @@ def scan_base_morpho_liquidations():
         return 0
 
     items = data.get("data", {}).get("marketPositions", {}).get("items", [])
-    print(f"[Morpho] Base 链共拉取到 {len(items)} 个濒危借款仓位 (HF <= {WARN_HF_THRESHOLD})，开始筛选小额目标...")
+    print(f"[Morpho] Base 链共拉取到 {len(items)} 个非穿仓濒危仓位，开始筛选真活矿...")
 
     liquidatable_count = 0
     endangered_count = 0
@@ -96,10 +98,13 @@ def scan_base_morpho_liquidations():
         debt_usd = float(state.get("borrowAssetsUsd") or 0)
         coll_usd = float(state.get("collateralUsd") or 0)
 
+        # 铁律：抵押品必须大于债务，否则是穿仓亏钱单，直接跳过
+        if coll_usd <= debt_usd:
+            continue
+
         if hf < 1.0:
             all_hf_under_1 += 1
 
-        # 过滤掉太小（粉尘）或太大（400U吃不下）的仓位
         if debt_usd < MIN_DEBT_USD or debt_usd > MAX_DEBT_USD:
             continue
 
@@ -107,20 +112,21 @@ def scan_base_morpho_liquidations():
         market = pos.get("market") or {}
         loan_sym = (market.get("loanAsset") or {}).get("symbol", "?")
         coll_sym = (market.get("collateralAsset") or {}).get("symbol", "?")
-        est_bonus_usd = debt_usd * 0.04
+        # 真实最高可赚空间：不超过抵押品与债务的差额
+        est_bonus_usd = min(debt_usd * 0.04, coll_usd - debt_usd)
 
         if hf < 1.0:
             liquidatable_count += 1
             print(
-                f"  🔥 [可立刻清算!] HF={hf:.4f} | 债务=${debt_usd:.2f} {loan_sym} | "
-                f"抵押=${coll_usd:.2f} {coll_sym} | 预估赏金~${est_bonus_usd:.2f} | 用户={user_addr}"
+                f"  🔥 [活矿可清算!] HF={hf:.4f} | 债务=${debt_usd:.2f} {loan_sym} | "
+                f"抵押=${coll_usd:.2f} {coll_sym} | 预估净赚~${est_bonus_usd:.2f} | 用户={user_addr}"
             )
             msg = (
-                f"🔥 【Base 链 Morpho 发现可清算小额坏账！】\n"
+                f"🔥 【Base 链 Morpho 发现真·活矿清算！】\n"
                 f"❤️ 健康度 (HF)：{hf:.4f} (< 1.0)\n"
                 f"💸 债务金额：${debt_usd:.2f} ({loan_sym})\n"
                 f"🏦 抵押资产：${coll_usd:.2f} ({coll_sym})\n"
-                f"💰 预估清算赏金：~${est_bonus_usd:.2f}\n"
+                f"💰 预估清算利润：~${est_bonus_usd:.2f}\n"
                 f"👤 借款人：{user_addr}\n\n"
                 f"🔗 查借款人地址：\n"
                 f"https://basescan.org/address/{user_addr}"
@@ -136,8 +142,8 @@ def scan_base_morpho_liquidations():
                 )
 
     print(
-        f"[Morpho] 扫描完成 | 全额段 HF<1 共 {all_hf_under_1} 个 | "
-        f"🔥 $50-$400 可立刻清算: {liquidatable_count} 个 | "
+        f"[Morpho] 扫描完成 | 全额段非穿仓 HF<1 共 {all_hf_under_1} 个 | "
+        f"🔥 $50-$400 活矿可清算: {liquidatable_count} 个 | "
         f"⚠️ $50-$400 濒危盯防: {endangered_count} 个"
     )
     return liquidatable_count
@@ -160,4 +166,4 @@ def check_hyperevm():
 if __name__ == "__main__":
     hits = scan_base_morpho_liquidations()
     check_hyperevm()
-    print(f"\n四号机本轮探矿结束，发现 {hits} 个可立刻清算的真目标。")
+    print(f"\n四号机本轮探矿结束，发现 {hits} 个真·活矿目标。")
