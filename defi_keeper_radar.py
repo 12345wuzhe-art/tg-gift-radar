@@ -52,7 +52,6 @@ def scan_base_morpho_liquidations():
             address
           }
           market {
-            id
             loanAsset {
               symbol
             }
