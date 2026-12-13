@@ -4,7 +4,9 @@ import requests
 from web3 import Web3
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
+# 推送到总控群的 4号-链上清道夫 话题
+GROUP_CHAT_ID = "-1005841435748"
+THREAD_ID = 8
 
 # 专盯 400U 本金吃得下的小额活矿区间（美元）
 MIN_DEBT_USD = 50.0
@@ -21,7 +23,11 @@ def send_tg(msg):
     try:
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": msg},
+            json={
+                "chat_id": GROUP_CHAT_ID,
+                "message_thread_id": THREAD_ID,
+                "text": msg,
+            },
             timeout=10,
         )
     except Exception as e:
@@ -112,7 +118,6 @@ def scan_base_morpho_liquidations():
         market = pos.get("market") or {}
         loan_sym = (market.get("loanAsset") or {}).get("symbol", "?")
         coll_sym = (market.get("collateralAsset") or {}).get("symbol", "?")
-        # 真实最高可赚空间：不超过抵押品与债务的差额
         est_bonus_usd = min(debt_usd * 0.04, coll_usd - debt_usd)
 
         if hf < 1.0:
