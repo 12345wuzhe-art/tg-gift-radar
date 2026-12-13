@@ -6,62 +6,14 @@ from web3 import Web3
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 净赚阈值（美元）：探矿期保持 0.5U，只推真正能执行通过的真矿
-MIN_NET_PROFIT_USD = 0.50
-MAX_VAULTS_TO_SCAN = 150
+# 专盯 400U 本金吃得下的小额坏账区间（美元）
+MIN_DEBT_USD = 50.0
+MAX_DEBT_USD = 400.0
+# 濒危预警线：健康度低于 1.03 就纳入视野，低于 1.00 为可直接清算
+WARN_HF_THRESHOLD = 1.03
 
-BASE_RPC = "https://mainnet.base.org"
+MORPHO_API = "https://blue-api.morpho.org/graphql"
 HYPEREVM_RPC = "https://rpc.hyperliquid.xyz/evm"
-
-# Base 链官方 WETH 地址（用于校验赏金是否为真 WETH）
-BASE_WETH = "0x4200000000000000000000000000000000000006"
-# 模拟散户调用的测试地址（不涉及任何私钥和资金）
-DUMMY_CALLER = "0x1111111111111111111111111111111111111111"
-
-VAULT_ABI = [
-    {
-        "inputs": [],
-        "name": "strategy",
-        "outputs": [{"internalType": "address", "name": "", "type": "address"}],
-        "stateMutability": "view",
-        "type": "function",
-    }
-]
-
-STRATEGY_ABI = [
-    {
-        "inputs": [],
-        "name": "callReward",
-        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "native",
-        "outputs": [{"internalType": "address", "name": "", "type": "address"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "harvest",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-    {
-        "inputs": [{"internalType": "address", "name": "callFeeRecipient", "type": "address"}],
-        "name": "harvest",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-]
-
-HYPEREVM_STRATEGIES = [
-    # 后续挖到 HyperEVM 新协议直接往这里加地址
-]
 
 
 def send_tg(msg):
@@ -75,136 +27,118 @@ def send_tg(msg):
         print(f"Telegram 推送失败: {e}")
 
 
-def get_eth_price():
-    try:
-        r = requests.get("https://api.beefy.finance/prices", timeout=15)
-        if r.status_code == 200:
-            data = r.json()
-            return float(data.get("ETH") or data.get("WETH") or 2000.0)
-    except Exception:
-        pass
-    return 2000.0
+def scan_base_morpho_liquidations():
+    print(f"=== 开始扫描 Base 链 Morpho 小额清算 (${MIN_DEBT_USD:.0f}-${MAX_DEBT_USD:.0f}) ===")
 
-
-def simulate_harvest(strat_contract, caller):
+    query = """
+    query ($minDebt: Float!, $maxDebt: Float!, $maxHf: Float!) {
+      marketPositions(
+        first: 100
+        where: {
+          chainId_in: [8453]
+          borrowAssetsUsd_gte: $minDebt
+          borrowAssetsUsd_lte: $maxDebt
+          healthFactor_lte: $maxHf
+        }
+      ) {
+        items {
+          healthFactor
+          borrowAssetsUsd
+          collateralAssetsUsd
+          user {
+            address
+          }
+          market {
+            uniqueKey
+            lltv
+            loanAsset {
+              symbol
+            }
+            collateralAsset {
+              symbol
+            }
+          }
+        }
+      }
+    }
     """
-    免费链上模拟执行 harvest，验证散户是否有权限调用。
-    返回 (是否通过, 调用方式, 失败原因)
-    """
-    # 优先尝试带地址参数的 harvest(address)
-    try:
-        strat_contract.get_function_by_signature("harvest(address)")(caller).call({"from": caller})
-        return True, "harvest(address)", ""
-    except Exception as e1:
-        # 再尝试无参数的 harvest()
-        try:
-            strat_contract.get_function_by_signature("harvest()")().call({"from": caller})
-            return True, "harvest()", ""
-        except Exception as e2:
-            err = str(e2)[:80]
-            return False, "", err
 
-
-def scan_base_beefy():
-    print("=== 开始扫描 Base 链 Beefy 机枪池（带真矿试跑过滤）===")
-    w3 = Web3(Web3.HTTPProvider(BASE_RPC, request_kwargs={"timeout": 15}))
-    if not w3.is_connected():
-        print("[Base] RPC 连接失败")
-        return 0
-
-    eth_price = get_eth_price()
-    gas_price_wei = w3.eth.gas_price
-    est_gas_eth = (gas_price_wei * 450_000) / 1e18
-    est_gas_usd = est_gas_eth * eth_price
-    print(f"[Base] 连接成功 | ETH=${eth_price:.2f} | 预估单次 Gas=${est_gas_usd:.4f}")
+    variables = {
+        "minDebt": MIN_DEBT_USD,
+        "maxDebt": MAX_DEBT_USD,
+        "maxHf": WARN_HF_THRESHOLD,
+    }
 
     try:
-        resp = requests.get("https://api.beefy.finance/vaults", timeout=20)
-        all_vaults = resp.json()
+        resp = requests.post(
+            MORPHO_API,
+            json={"query": query, "variables": variables},
+            headers={"Content-Type": "application/json"},
+            timeout=20,
+        )
+        data = resp.json()
     except Exception as e:
-        print(f"[Base] 拉取池子列表失败: {e}")
+        print(f"[Morpho] 接口请求失败: {e}")
         return 0
 
-    base_vaults = [
-        v for v in all_vaults
-        if v.get("chain") == "base" and v.get("status") == "active" and v.get("earnContractAddress")
-    ]
-    total_to_scan = min(len(base_vaults), MAX_VAULTS_TO_SCAN)
-    print(f"[Base] 共 {len(base_vaults)} 个活跃池，本次全量扫描 {total_to_scan} 个...")
+    if "errors" in data:
+        print(f"[Morpho] GraphQL 查询报错: {data['errors']}")
+        return 0
 
-    checked = 0
-    raw_hits = 0
-    blocked_hits = 0
-    true_hits = 0
+    items = data.get("data", {}).get("marketPositions", {}).get("items", [])
+    print(f"[Morpho] Base 链共扫到 {len(items)} 个濒危/可清算小额仓位 (HF <= {WARN_HF_THRESHOLD})")
 
-    for v in base_vaults[:total_to_scan]:
-        vault_name = v.get("name", v.get("id", "Unknown"))
-        vault_addr = v.get("earnContractAddress")
-        strat_addr = v.get("strategy")
+    # 按健康度从低到高排序（最危险的排最前）
+    items = [i for i in items if i.get("healthFactor") is not None]
+    items.sort(key=lambda x: float(x["healthFactor"]))
 
-        try:
-            if not strat_addr:
-                vault_contract = w3.eth.contract(
-                    address=Web3.to_checksum_address(vault_addr), abi=VAULT_ABI
-                )
-                strat_addr = vault_contract.functions.strategy().call()
+    liquidatable_count = 0
+    endangered_count = 0
 
-            strat_contract = w3.eth.contract(
-                address=Web3.to_checksum_address(strat_addr), abi=STRATEGY_ABI
+    for pos in items:
+        hf = float(pos["healthFactor"])
+        debt_usd = float(pos.get("borrowAssetsUsd") or 0)
+        coll_usd = float(pos.get("collateralAssetsUsd") or 0)
+        user_addr = pos["user"]["address"]
+        market = pos["market"]
+        loan_sym = market["loanAsset"]["symbol"] if market.get("loanAsset") else "?"
+        coll_sym = market["collateralAsset"]["symbol"] if market.get("collateralAsset") else "?"
+        market_key = market["uniqueKey"]
+
+        # 估算清算奖励（Morpho 通常 3%~5% 起步）
+        est_bonus_usd = debt_usd * 0.04
+
+        if hf < 1.0:
+            liquidatable_count += 1
+            print(
+                f"  🔥 [可立刻清算!] HF={hf:.4f} | 债务=${debt_usd:.2f} {loan_sym} | "
+                f"抵押=${coll_usd:.2f} {coll_sym} | 预估赏金~${est_bonus_usd:.2f} | 用户={user_addr}"
             )
-            reward_wei = strat_contract.functions.callReward().call()
-            checked += 1
-
-            if reward_wei <= 0:
-                continue
-
-            # 校验赏金币种是否为 WETH
-            try:
-                native_token = strat_contract.functions.native().call()
-                if native_token.lower() != BASE_WETH.lower():
-                    continue
-            except Exception:
-                pass
-
-            reward_eth = reward_wei / 1e18
-            reward_usd = reward_eth * eth_price
-            net_profit_usd = reward_usd - est_gas_usd
-
-            if net_profit_usd < MIN_NET_PROFIT_USD:
-                continue
-
-            raw_hits += 1
-
-            # 核心过滤器：免费链上模拟试跑 harvest
-            ok, method_sig, err_msg = simulate_harvest(strat_contract, DUMMY_CALLER)
-            if ok:
-                true_hits += 1
-                print(f"  ✅ [真矿命中!] {vault_name} | 赏金=${reward_usd:.2f} | 净赚=${net_profit_usd:.2f} | 方法={method_sig}")
-                msg = (
-                    f"✅ 【Base 链真矿命中（试跑通过）】\n"
-                    f"📦 池子：{vault_name}\n"
-                    f"💰 赏金：${reward_usd:.2f} ({reward_eth:.6f} WETH)\n"
-                    f"⛽ 预估 Gas：${est_gas_usd:.4f}\n"
-                    f"📈 预计净赚：${net_profit_usd:.2f}\n"
-                    f"⚙️ 可调用方法：{method_sig}\n\n"
-                    f"🔗 合约直达：\n"
-                    f"https://basescan.org/address/{strat_addr}#writeContract"
+            msg = (
+                f"🔥 【Base 链 Morpho 发现可清算小额坏账！】\n"
+                f"❤️ 健康度 (HF)：{hf:.4f} (< 1.0)\n"
+                f"💸 债务金额：${debt_usd:.2f} ({loan_sym})\n"
+                f"🏦 抵押资产：${coll_usd:.2f} ({coll_sym})\n"
+                f"💰 预估清算赏金：~${est_bonus_usd:.2f}\n"
+                f"👤 借款人：{user_addr}\n\n"
+                f"🔗 市场直达：\n"
+                f"https://app.morpho.org/market?id={market_key}&network=base"
+            )
+            send_tg(msg)
+            time.sleep(0.5)
+        else:
+            endangered_count += 1
+            if endangered_count <= 10:
+                print(
+                    f"  ⚠️ [濒危盯防] HF={hf:.4f} | 债务=${debt_usd:.2f} {loan_sym} | "
+                    f"抵押=${coll_usd:.2f} {coll_sym} | 用户={user_addr[:10]}..."
                 )
-                send_tg(msg)
-                time.sleep(0.5)
-            else:
-                blocked_hits += 1
-                print(f"  ❌ [踢掉假矿] {vault_name} | 表面赏金=${reward_usd:.2f} | 原因: {err_msg}")
-        except Exception:
-            continue
-
-        time.sleep(0.1)
 
     print(
-        f"[Base] 扫描完成 | 读取 {checked} 个合约 | 表面高赏金 {raw_hits} 个 | "
-        f"踢掉权限锁/报错 {blocked_hits} 个 | ✅ 真正可领真矿 {true_hits} 个"
+        f"[Morpho] 扫描完成 | 🔥 可立刻清算: {liquidatable_count} 个 | "
+        f"⚠️ 濒危盯防 (1.00~{WARN_HF_THRESHOLD}): {endangered_count} 个"
     )
-    return true_hits
+    return liquidatable_count
 
 
 def check_hyperevm():
@@ -222,6 +156,6 @@ def check_hyperevm():
 
 
 if __name__ == "__main__":
-    true_hits = scan_base_beefy()
+    hits = scan_base_morpho_liquidations()
     check_hyperevm()
-    print(f"\n四号机本轮探矿结束，共命中 {true_hits} 个真正可收割的真矿。")
+    print(f"\n四号机本轮探矿结束，发现 {hits} 个可立刻清算的真目标。")
