@@ -5,7 +5,9 @@ from datetime import datetime, timezone, timedelta
 import requests
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
+# 推送到总控群的 2号-软件掘墓 话题
+GROUP_CHAT_ID = "-1005841435748"
+THREAD_ID = 4
 
 # 抓取最近 35 分钟内的新帖（配合每 30 分钟跑一次，防重复）
 LOOKBACK_MINUTES = 35
@@ -55,7 +57,11 @@ def send_tg(source, title, matched, link):
     )
     requests.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": msg},
+        json={
+            "chat_id": GROUP_CHAT_ID,
+            "message_thread_id": THREAD_ID,
+            "text": msg,
+        },
         timeout=10,
     )
 
@@ -76,64 +82,4 @@ def scan_reddit_mirror(cutoff_ts):
         try:
             resp = fetch_with_retry(url)
             if resp.status_code != 200:
-                print(f"[Reddit r/{sub}] 访问失败，状态码: {resp.status_code}")
-                continue
-
-            posts = resp.json().get("data", [])
-            hits = 0
-            for p in posts:
-                created = p.get("created_utc", 0)
-                if created < cutoff_ts:
-                    continue
-                title = (p.get("title") or "").strip()
-                title_lower = title.lower()
-                matched = [kw for kw in KEYWORDS if kw in title_lower]
-                if not matched:
-                    continue
-
-                permalink = p.get("permalink", "")
-                link = f"https://www.reddit.com{permalink}" if permalink else p.get("full_link", "")
-                send_tg(f"Reddit r/{sub}", title, matched, link)
-                hits += 1
-                total_hits += 1
-                time.sleep(0.5)
-
-            print(f"[Reddit r/{sub}] 扫描成功 | 拉取 {len(posts)} 帖 | 命中 {hits} 条")
-        except Exception as e:
-            print(f"[Reddit r/{sub}] 扫描异常: {e}")
-        time.sleep(2.0)
-    return total_hits
-
-def scan_hacker_news(cutoff_ts):
-    url = f"https://hn.algolia.com/api/v1/search_by_date?tags=story&hitsPerPage=50&numericFilters=created_at_i>{int(cutoff_ts)}"
-    hits = 0
-    try:
-        resp = fetch_with_retry(url, retries=2, timeout=15)
-        if resp.status_code != 200:
-            print(f"[HackerNews] 访问失败，状态码: {resp.status_code}")
-            return 0
-
-        items = resp.json().get("hits", [])
-        for item in items:
-            title = (item.get("title") or "").strip()
-            title_lower = title.lower()
-            matched = [kw for kw in KEYWORDS if kw in title_lower]
-            if not matched:
-                continue
-
-            obj_id = item.get("objectID", "")
-            link = f"https://news.ycombinator.com/item?id={obj_id}"
-            send_tg("Hacker News", title, matched, link)
-            hits += 1
-            time.sleep(0.5)
-
-        print(f"[HackerNews] 扫描成功 | 拉取 {len(items)} 帖 | 命中 {hits} 条")
-    except Exception as e:
-        print(f"[HackerNews] 扫描异常: {e}")
-    return hits
-
-if __name__ == "__main__":
-    cutoff_ts = (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MINUTES)).timestamp()
-    r_hits = scan_reddit_mirror(cutoff_ts)
-    h_hits = scan_hacker_news(cutoff_ts)
-    print(f"全部扫描完成，本轮共命中 {r_hits + h_hits} 条高意图需求。")
+                print(f"[Reddit r/{
