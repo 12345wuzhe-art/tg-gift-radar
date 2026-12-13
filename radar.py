@@ -4,7 +4,9 @@ import time
 import requests
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
+# 推送到总控群的 1号-TG礼物 话题
+GROUP_CHAT_ID = "-1005841435748"
+THREAD_ID = 2
 
 # 预算上限（15 TON ≈ 47 U）& 最小套利空间（10%）
 MAX_PRICE_TON = 15.0
@@ -88,7 +90,11 @@ def check_fragment(name, slug):
         )
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": msg},
+            json={
+                "chat_id": GROUP_CHAT_ID,
+                "message_thread_id": THREAD_ID,
+                "text": msg,
+            },
             timeout=10,
         )
 
