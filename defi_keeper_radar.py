@@ -6,15 +6,18 @@ from web3 import Web3
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 净赚阈值（美元）：探矿期设低一点（0.5U），方便观察哪些池子没人卷
+# 净赚阈值（美元）：探矿期保持 0.5U，只推真正能执行通过的真矿
 MIN_NET_PROFIT_USD = 0.50
-# 扫描池子上限（控制单次运行在 1-2 分钟内，防止 RPC 限流）
-MAX_VAULTS_TO_SCAN = 60
+MAX_VAULTS_TO_SCAN = 150
 
 BASE_RPC = "https://mainnet.base.org"
 HYPEREVM_RPC = "https://rpc.hyperliquid.xyz/evm"
 
-# 最小化 ABI：只读 strategy 地址和 callReward 赏金
+# Base 链官方 WETH 地址（用于校验赏金是否为真 WETH）
+BASE_WETH = "0x4200000000000000000000000000000000000006"
+# 模拟散户调用的测试地址（不涉及任何私钥和资金）
+DUMMY_CALLER = "0x1111111111111111111111111111111111111111"
+
 VAULT_ABI = [
     {
         "inputs": [],
@@ -32,12 +35,32 @@ STRATEGY_ABI = [
         "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
         "stateMutability": "view",
         "type": "function",
-    }
+    },
+    {
+        "inputs": [],
+        "name": "native",
+        "outputs": [{"internalType": "address", "name": "", "type": "address"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "inputs": [],
+        "name": "harvest",
+        "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function",
+    },
+    {
+        "inputs": [{"internalType": "address", "name": "callFeeRecipient", "type": "address"}],
+        "name": "harvest",
+        "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function",
+    },
 ]
 
-# HyperEVM 预留策略合约清单（后续挖到新协议直接往这里加地址）
 HYPEREVM_STRATEGIES = [
-    # {"name": "示例协议", "address": "0x..."}
+    # 后续挖到 HyperEVM 新协议直接往这里加地址
 ]
 
 
@@ -57,14 +80,33 @@ def get_eth_price():
         r = requests.get("https://api.beefy.finance/prices", timeout=15)
         if r.status_code == 200:
             data = r.json()
-            return float(data.get("ETH") or data.get("WETH") or 3000.0)
+            return float(data.get("ETH") or data.get("WETH") or 2000.0)
     except Exception:
         pass
-    return 3000.0
+    return 2000.0
+
+
+def simulate_harvest(strat_contract, caller):
+    """
+    免费链上模拟执行 harvest，验证散户是否有权限调用。
+    返回 (是否通过, 调用方式, 失败原因)
+    """
+    # 优先尝试带地址参数的 harvest(address)
+    try:
+        strat_contract.get_function_by_signature("harvest(address)")(caller).call({"from": caller})
+        return True, "harvest(address)", ""
+    except Exception as e1:
+        # 再尝试无参数的 harvest()
+        try:
+            strat_contract.get_function_by_signature("harvest()")().call({"from": caller})
+            return True, "harvest()", ""
+        except Exception as e2:
+            err = str(e2)[:80]
+            return False, "", err
 
 
 def scan_base_beefy():
-    print("=== 开始扫描 Base 链 Beefy 机枪池赏金 ===")
+    print("=== 开始扫描 Base 链 Beefy 机枪池（带真矿试跑过滤）===")
     w3 = Web3(Web3.HTTPProvider(BASE_RPC, request_kwargs={"timeout": 15}))
     if not w3.is_connected():
         print("[Base] RPC 连接失败")
@@ -72,27 +114,30 @@ def scan_base_beefy():
 
     eth_price = get_eth_price()
     gas_price_wei = w3.eth.gas_price
-    # 一次 harvest 交易大约消耗 400,000 Gas
-    est_gas_eth = (gas_price_wei * 400_000) / 1e18
+    est_gas_eth = (gas_price_wei * 450_000) / 1e18
     est_gas_usd = est_gas_eth * eth_price
-    print(f"[Base] 连接成功 | ETH=${eth_price:.2f} | 预估单次 Harvest Gas=${est_gas_usd:.4f}")
+    print(f"[Base] 连接成功 | ETH=${eth_price:.2f} | 预估单次 Gas=${est_gas_usd:.4f}")
 
     try:
         resp = requests.get("https://api.beefy.finance/vaults", timeout=20)
         all_vaults = resp.json()
     except Exception as e:
-        print(f"[Base] 拉取 Beefy 池子列表失败: {e}")
+        print(f"[Base] 拉取池子列表失败: {e}")
         return 0
 
     base_vaults = [
         v for v in all_vaults
         if v.get("chain") == "base" and v.get("status") == "active" and v.get("earnContractAddress")
     ]
-    print(f"[Base] 共找到 {len(base_vaults)} 个活跃池子，本次扫描前 {min(len(base_vaults), MAX_VAULTS_TO_SCAN)} 个...")
+    total_to_scan = min(len(base_vaults), MAX_VAULTS_TO_SCAN)
+    print(f"[Base] 共 {len(base_vaults)} 个活跃池，本次全量扫描 {total_to_scan} 个...")
 
-    hits = 0
     checked = 0
-    for v in base_vaults[:MAX_VAULTS_TO_SCAN]:
+    raw_hits = 0
+    blocked_hits = 0
+    true_hits = 0
+
+    for v in base_vaults[:total_to_scan]:
         vault_name = v.get("name", v.get("id", "Unknown"))
         vault_addr = v.get("earnContractAddress")
         strat_addr = v.get("strategy")
@@ -110,33 +155,56 @@ def scan_base_beefy():
             reward_wei = strat_contract.functions.callReward().call()
             checked += 1
 
-            if reward_wei > 0:
-                reward_eth = reward_wei / 1e18
-                reward_usd = reward_eth * eth_price
-                net_profit_usd = reward_usd - est_gas_usd
+            if reward_wei <= 0:
+                continue
 
-                if net_profit_usd >= MIN_NET_PROFIT_USD:
-                    hits += 1
-                    print(f"  💰 [命中] {vault_name} | 赏金=${reward_usd:.2f} | 净赚=${net_profit_usd:.2f}")
-                    msg = (
-                        f"🧹 【Base 链清道夫探矿命中】\n"
-                        f"📦 池子：{vault_name}\n"
-                        f"💰 当前可领赏金：${reward_usd:.2f} ({reward_eth:.6f} ETH)\n"
-                        f"⛽ 预估 Gas 费：${est_gas_usd:.4f}\n"
-                        f"📈 预计净赚：${net_profit_usd:.2f}\n\n"
-                        f"🔗 策略合约（查 BaseScan）：\n"
-                        f"https://basescan.org/address/{strat_addr}#writeContract"
-                    )
-                    send_tg(msg)
-                    time.sleep(0.5)
+            # 校验赏金币种是否为 WETH
+            try:
+                native_token = strat_contract.functions.native().call()
+                if native_token.lower() != BASE_WETH.lower():
+                    continue
+            except Exception:
+                pass
+
+            reward_eth = reward_wei / 1e18
+            reward_usd = reward_eth * eth_price
+            net_profit_usd = reward_usd - est_gas_usd
+
+            if net_profit_usd < MIN_NET_PROFIT_USD:
+                continue
+
+            raw_hits += 1
+
+            # 核心过滤器：免费链上模拟试跑 harvest
+            ok, method_sig, err_msg = simulate_harvest(strat_contract, DUMMY_CALLER)
+            if ok:
+                true_hits += 1
+                print(f"  ✅ [真矿命中!] {vault_name} | 赏金=${reward_usd:.2f} | 净赚=${net_profit_usd:.2f} | 方法={method_sig}")
+                msg = (
+                    f"✅ 【Base 链真矿命中（试跑通过）】\n"
+                    f"📦 池子：{vault_name}\n"
+                    f"💰 赏金：${reward_usd:.2f} ({reward_eth:.6f} WETH)\n"
+                    f"⛽ 预估 Gas：${est_gas_usd:.4f}\n"
+                    f"📈 预计净赚：${net_profit_usd:.2f}\n"
+                    f"⚙️ 可调用方法：{method_sig}\n\n"
+                    f"🔗 合约直达：\n"
+                    f"https://basescan.org/address/{strat_addr}#writeContract"
+                )
+                send_tg(msg)
+                time.sleep(0.5)
+            else:
+                blocked_hits += 1
+                print(f"  ❌ [踢掉假矿] {vault_name} | 表面赏金=${reward_usd:.2f} | 原因: {err_msg}")
         except Exception:
-            # 部分特殊池子没有 callReward 接口，直接跳过
             continue
 
-        time.sleep(0.15)
+        time.sleep(0.1)
 
-    print(f"[Base] 扫描完成 | 有效读取 {checked} 个策略合约 | 命中 {hits} 个高赏金池")
-    return hits
+    print(
+        f"[Base] 扫描完成 | 读取 {checked} 个合约 | 表面高赏金 {raw_hits} 个 | "
+        f"踢掉权限锁/报错 {blocked_hits} 个 | ✅ 真正可领真矿 {true_hits} 个"
+    )
+    return true_hits
 
 
 def check_hyperevm():
@@ -147,7 +215,6 @@ def check_hyperevm():
             block = w3.eth.block_number
             gas_gwei = w3.from_wei(w3.eth.gas_price, "gwei")
             print(f"[HyperEVM] 通道打通 ✅ | 最新区块: {block} | Gas: {gas_gwei:.4f} Gwei")
-            print(f"[HyperEVM] 当前监控合约数: {len(HYPEREVM_STRATEGIES)}（待填入新协议地址）")
         else:
             print("[HyperEVM] RPC 连接失败")
     except Exception as e:
@@ -155,6 +222,6 @@ def check_hyperevm():
 
 
 if __name__ == "__main__":
-    base_hits = scan_base_beefy()
+    true_hits = scan_base_beefy()
     check_hyperevm()
-    print(f"\n四号机本轮探矿结束，共命中 {base_hits} 个待收割目标。")
+    print(f"\n四号机本轮探矿结束，共命中 {true_hits} 个真正可收割的真矿。")
