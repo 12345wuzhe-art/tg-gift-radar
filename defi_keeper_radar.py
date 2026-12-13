@@ -9,8 +9,8 @@ CHAT_ID = os.environ["CHAT_ID"]
 # 专盯 400U 本金吃得下的小额坏账区间（美元）
 MIN_DEBT_USD = 50.0
 MAX_DEBT_USD = 400.0
-# 濒危预警线：健康度低于 1.03 就纳入视野，低于 1.00 为可直接清算
-WARN_HF_THRESHOLD = 1.03
+# 濒危预警线：健康度低于 1.05 就纳入视野，低于 1.00 为可直接清算
+WARN_HF_THRESHOLD = 1.05
 
 MORPHO_API = "https://blue-api.morpho.org/graphql"
 HYPEREVM_RPC = "https://rpc.hyperliquid.xyz/evm"
@@ -31,26 +31,28 @@ def scan_base_morpho_liquidations():
     print(f"=== 开始扫描 Base 链 Morpho 小额清算 (${MIN_DEBT_USD:.0f}-${MAX_DEBT_USD:.0f}) ===")
 
     query = """
-    query ($minDebt: Float!, $maxDebt: Float!, $maxHf: Float!) {
+    query ($maxHf: Float!) {
       marketPositions(
         first: 100
+        orderBy: HealthFactor
+        orderDirection: Asc
         where: {
           chainId_in: [8453]
-          borrowAssetsUsd_gte: $minDebt
-          borrowAssetsUsd_lte: $maxDebt
+          borrowShares_gte: 1
           healthFactor_lte: $maxHf
         }
       ) {
         items {
           healthFactor
-          borrowAssetsUsd
-          collateralAssetsUsd
+          state {
+            borrowAssetsUsd
+            collateralUsd
+          }
           user {
             address
           }
           market {
-            uniqueKey
-            lltv
+            id
             loanAsset {
               symbol
             }
@@ -63,16 +65,10 @@ def scan_base_morpho_liquidations():
     }
     """
 
-    variables = {
-        "minDebt": MIN_DEBT_USD,
-        "maxDebt": MAX_DEBT_USD,
-        "maxHf": WARN_HF_THRESHOLD,
-    }
-
     try:
         resp = requests.post(
             MORPHO_API,
-            json={"query": query, "variables": variables},
+            json={"query": query, "variables": {"maxHf": WARN_HF_THRESHOLD}},
             headers={"Content-Type": "application/json"},
             timeout=20,
         )
@@ -86,26 +82,32 @@ def scan_base_morpho_liquidations():
         return 0
 
     items = data.get("data", {}).get("marketPositions", {}).get("items", [])
-    print(f"[Morpho] Base 链共扫到 {len(items)} 个濒危/可清算小额仓位 (HF <= {WARN_HF_THRESHOLD})")
-
-    # 按健康度从低到高排序（最危险的排最前）
-    items = [i for i in items if i.get("healthFactor") is not None]
-    items.sort(key=lambda x: float(x["healthFactor"]))
+    print(f"[Morpho] Base 链共拉取到 {len(items)} 个濒危借款仓位 (HF <= {WARN_HF_THRESHOLD})，开始筛选小额目标...")
 
     liquidatable_count = 0
     endangered_count = 0
+    all_hf_under_1 = 0
 
     for pos in items:
-        hf = float(pos["healthFactor"])
-        debt_usd = float(pos.get("borrowAssetsUsd") or 0)
-        coll_usd = float(pos.get("collateralAssetsUsd") or 0)
-        user_addr = pos["user"]["address"]
-        market = pos["market"]
-        loan_sym = market["loanAsset"]["symbol"] if market.get("loanAsset") else "?"
-        coll_sym = market["collateralAsset"]["symbol"] if market.get("collateralAsset") else "?"
-        market_key = market["uniqueKey"]
+        hf_raw = pos.get("healthFactor")
+        if hf_raw is None:
+            continue
+        hf = float(hf_raw)
+        state = pos.get("state") or {}
+        debt_usd = float(state.get("borrowAssetsUsd") or 0)
+        coll_usd = float(state.get("collateralUsd") or 0)
 
-        # 估算清算奖励（Morpho 通常 3%~5% 起步）
+        if hf < 1.0:
+            all_hf_under_1 += 1
+
+        # 过滤掉太小（粉尘）或太大（400U吃不下）的仓位
+        if debt_usd < MIN_DEBT_USD or debt_usd > MAX_DEBT_USD:
+            continue
+
+        user_addr = pos["user"]["address"]
+        market = pos.get("market") or {}
+        loan_sym = (market.get("loanAsset") or {}).get("symbol", "?")
+        coll_sym = (market.get("collateralAsset") or {}).get("symbol", "?")
         est_bonus_usd = debt_usd * 0.04
 
         if hf < 1.0:
@@ -121,22 +123,23 @@ def scan_base_morpho_liquidations():
                 f"🏦 抵押资产：${coll_usd:.2f} ({coll_sym})\n"
                 f"💰 预估清算赏金：~${est_bonus_usd:.2f}\n"
                 f"👤 借款人：{user_addr}\n\n"
-                f"🔗 市场直达：\n"
-                f"https://app.morpho.org/market?id={market_key}&network=base"
+                f"🔗 查借款人地址：\n"
+                f"https://basescan.org/address/{user_addr}"
             )
             send_tg(msg)
             time.sleep(0.5)
         else:
             endangered_count += 1
-            if endangered_count <= 10:
+            if endangered_count <= 15:
                 print(
                     f"  ⚠️ [濒危盯防] HF={hf:.4f} | 债务=${debt_usd:.2f} {loan_sym} | "
                     f"抵押=${coll_usd:.2f} {coll_sym} | 用户={user_addr[:10]}..."
                 )
 
     print(
-        f"[Morpho] 扫描完成 | 🔥 可立刻清算: {liquidatable_count} 个 | "
-        f"⚠️ 濒危盯防 (1.00~{WARN_HF_THRESHOLD}): {endangered_count} 个"
+        f"[Morpho] 扫描完成 | 全额段 HF<1 共 {all_hf_under_1} 个 | "
+        f"🔥 $50-$400 可立刻清算: {liquidatable_count} 个 | "
+        f"⚠️ $50-$400 濒危盯防: {endangered_count} 个"
     )
     return liquidatable_count
 
