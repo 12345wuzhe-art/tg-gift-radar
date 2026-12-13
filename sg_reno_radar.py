@@ -24,8 +24,11 @@ SUBREDDITS = [
     "SingaporeProperty",
 ]
 
-# HardwareZone 新加坡家居装修主板块 RSS
-HWZ_RSS_URL = "https://forums.hardwarezone.com.sg/forums/home-decor.193/index.rss"
+# HardwareZone 两个目标板块 RSS
+HWZ_FORUMS = {
+    "HWZ 房产家居": "https://forums.hardwarezone.com.sg/forums/homeseekers-and-homemakers.74/index.rss",
+    "HWZ 设计艺术": "https://forums.hardwarezone.com.sg/forums/design-visual-art-gallery-sig.123/index.rss",
+}
 
 CATEGORIES = {
     "🎨 艺术漆": [
@@ -224,38 +227,43 @@ def scan_reddit(cutoff_ts):
     return total_hits
 
 def scan_hwz(cutoff_ts):
-    hits = 0
-    try:
-        resp = fetch_with_retry(HWZ_RSS_URL)
-        if resp.status_code == 200:
-            root = ET.fromstring(resp.content)
-            items = root.findall(".//item")
-            for item in items:
-                pub_date_str = item.findtext("pubDate") or ""
-                if pub_date_str:
-                    try:
-                        pub_ts = parsedate_to_datetime(pub_date_str).timestamp()
-                        if pub_ts < cutoff_ts:
-                            continue
-                    except Exception:
-                        pass
+    total_hits = 0
+    for forum_name, rss_url in HWZ_FORUMS.items():
+        hits = 0
+        try:
+            resp = fetch_with_retry(rss_url)
+            if resp.status_code == 200:
+                root = ET.fromstring(resp.content)
+                items = root.findall(".//item")
+                for item in items:
+                    pub_date_str = item.findtext("pubDate") or ""
+                    if pub_date_str:
+                        try:
+                            pub_ts = parsedate_to_datetime(pub_date_str).timestamp()
+                            if pub_ts < cutoff_ts:
+                                continue
+                        except Exception:
+                            pass
 
-                title = item.findtext("title") or ""
-                desc = clean_html(item.findtext("description") or "")
-                link = item.findtext("link") or ""
-                full_text = f"{title} {desc}".strip()
+                    title = item.findtext("title") or ""
+                    desc = clean_html(item.findtext("description") or "")
+                    link = item.findtext("link") or ""
+                    full_text = f"{title} {desc}".strip()
 
-                cats, _ = match_lead(full_text, POST_INTENT_WORDS)
-                if cats:
-                    send_tg("HardwareZone 家居装修", "本地屋主发帖", cats, full_text, link)
-                    hits += 1
-                    time.sleep(0.5)
-            print(f"[HWZ 家居装修] 扫描成功 | 拉取 {len(items)} 帖 | 命中 {hits} 条")
-        else:
-            print(f"[HWZ 家居装修] 访问失败，状态码: {resp.status_code}")
-    except Exception as e:
-        print(f"[HWZ 家居装修] 扫描异常: {e}")
-    return hits
+                    cats, _ = match_lead(full_text, POST_INTENT_WORDS)
+                    if cats:
+                        send_tg(forum_name, "本地屋主发帖", cats, full_text, link)
+                        hits += 1
+                        total_hits += 1
+                        time.sleep(0.5)
+                print(f"[{forum_name}] 扫描成功 | 拉取 {len(items)} 帖 | 命中 {hits} 条")
+            else:
+                print(f"[{forum_name}] 访问失败，状态码: {resp.status_code}")
+        except Exception as e:
+            print(f"[{forum_name}] 扫描异常: {e}")
+
+        time.sleep(2.0)
+    return total_hits
 
 if __name__ == "__main__":
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MINUTES)).timestamp()
